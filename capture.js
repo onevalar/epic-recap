@@ -9,9 +9,11 @@ import './privacy.js';
 
 export const MAX_MINUTES = 10;
 export const SEGMENT_MINUTES = 5;
-export const MAX_SEGMENTS = 10;
 // Continuous mode keeps, and finally exports, this much before now (or before the stop).
 export const CONTINUOUS_KEEP_MINUTES = 30;
+// Four simultaneous tabs share one site's index. Allow partial edge segments
+// and a bounded margin for tab closures within the same half-hour.
+export const MAX_SEGMENTS = 4 * (Math.ceil(CONTINUOUS_KEEP_MINUTES / SEGMENT_MINUTES) + 2);
 const SHOT_LIMITS = { manual: { max: 18, reserved: 6 }, continuous: { max: 12, reserved: 4 } };
 const MIN_SHOT_GAP = 1000; // Chrome allows about two captures per second
 const MAX_NET = 5000;
@@ -27,6 +29,7 @@ const KEY = {
   perf: (tab) => `perf:${tab}`,
   device: (tab) => `device:${tab}`,
   handover: (tab) => `cur:${tab}`,
+  handoverCounts: (tab) => `cur:counts:${tab}`,
   segments: (origin) => `segs:${origin}`,
   segment: (id) => `seg:${id}`,
   segmentShot: (id, shotId) => `segshot:${id}:${shotId}`,
@@ -53,8 +56,14 @@ export async function getRecording(tabId) {
   return rec.mode === 'continuous' || Date.now() < rec.startedAt + MAX_MINUTES * 60000 ? rec : null;
 }
 
-export const setRecording = (tabId, rec) => chrome.storage.session.set({ [KEY.rec(tabId)]: rec });
-export const clearRecording = (tabId) => chrome.storage.session.remove(KEY.rec(tabId));
+export async function setRecording(tabId, rec) {
+  await chrome.storage.session.set({ [KEY.rec(tabId)]: rec });
+  updateNetworkOwner(tabId, rec);
+}
+export async function clearRecording(tabId) {
+  await chrome.storage.session.remove(KEY.rec(tabId));
+  updateNetworkOwner(tabId, null);
+}
 
 // Every tab currently recording, as [{ tabId, ...rec }].
 export async function recordingTabsList(mode) {
@@ -102,7 +111,7 @@ export function clearCollected(tabId) {
     const list = await getOne(KEY.shots(tabId), []);
     await local.remove([
       KEY.shots(tabId), ...list.map((s) => KEY.shot(tabId, s.id)),
-      KEY.net(tabId), KEY.perf(tabId), KEY.device(tabId), KEY.handover(tabId),
+      KEY.net(tabId), KEY.perf(tabId), KEY.device(tabId), KEY.handover(tabId), KEY.handoverCounts(tabId),
     ]);
   });
 }
@@ -121,12 +130,15 @@ export function handleShotRequest(tab, req) {
   return enqueue(() => takeShot(tab.id, req));
 }
 
-async function takeShot(tabId, { id, problem }) {
+async function takeShot(tabId, { id, problem, marker, startedAt }) {
   const rec = await getRecording(tabId);
-  if (!rec) return;
+  if (!rec || (startedAt != null && startedAt !== rec.startedAt) || typeof id !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/.test(id)) return;
   const limit = SHOT_LIMITS[rec.mode] || SHOT_LIMITS.manual;
+  const normalMax = limit.max - limit.reserved;
   const list = await getOne(KEY.shots(tabId), []);
-  if (list.length >= limit.max || (!problem && list.length >= limit.max - limit.reserved)) return;
+  if (list.some(s => s.id === id)) return;
+  // If normal quota is exhausted only because problem shots already fill the entire limit, skip normal shots.
+  if (!problem && list.length >= limit.max && !list.some((s) => !s.problem)) return;
   const wait = (lastShot.get(tabId) || 0) + MIN_SHOT_GAP - Date.now();
   if (wait > 0) {
     if (!problem) return;
@@ -134,13 +146,40 @@ async function takeShot(tabId, { id, problem }) {
   }
   // Only the tab the user is looking at can be captured.
   const tab = await chrome.tabs.get(tabId);
-  if (!tab.active) return;
+  const allowed = t => t.active && /^https?:/.test(t.url || '') &&
+    (rec.mode !== 'continuous' || new URL(t.url).origin === rec.origin);
+  if (!allowed(tab) || (await getRecording(tabId))?.startedAt !== rec.startedAt) return;
   const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 70 });
   lastShot.set(tabId, Date.now());
+  // captureVisibleTab targets the window. Reject a result if the user
+  // switched pages, navigated or ended recording during the async capture.
+  const after = await chrome.tabs.get(tabId);
+  if (!allowed(after) || after.windowId !== tab.windowId || after.url !== tab.url ||
+      (await getRecording(tabId))?.startedAt !== rec.startedAt) return;
+  const nextList = [...list];
+  const removedKeys = [];
+  if (!problem) {
+    const normalCount = nextList.filter((s) => !s.problem).length;
+    if (normalCount >= normalMax || nextList.length >= limit.max) {
+      const idx = nextList.findIndex((s) => !s.problem);
+      if (idx === -1) return;
+      const [old] = nextList.splice(idx, 1);
+      removedKeys.push(KEY.shot(tabId, old.id));
+    }
+  } else if (nextList.length >= limit.max) {
+    let idx = nextList.findIndex((s) => !s.problem);
+    if (idx === -1) idx = nextList.findIndex((s) => !s.marker);
+    if (idx === -1 && !marker) return;
+    if (idx === -1) idx = 0;
+    const [old] = nextList.splice(idx, 1);
+    removedKeys.push(KEY.shot(tabId, old.id));
+  }
+  const entry = { id, t: Date.now(), problem: Boolean(problem), ...(marker ? { marker: true } : {}) };
   await local.set({
     [KEY.shot(tabId, id)]: dataUrl,
-    [KEY.shots(tabId)]: [...list, { id, t: Date.now(), problem: Boolean(problem) }],
+    [KEY.shots(tabId)]: [...nextList, entry],
   });
+  if (removedKeys.length) await local.remove(removedKeys);
 }
 
 export async function getShots(tabId) {
@@ -155,18 +194,26 @@ export async function countShots(tabId) {
 
 // ---------- every network request (webRequest) ----------
 
-const recordingTabs = new Set();
+const recordingTabs = new Map();
+const pending = new Map();
+function updateNetworkOwner(tabId, rec) {
+  const old = recordingTabs.get(tabId);
+  if (rec && old?.startedAt === rec.startedAt && old.mode === rec.mode) return;
+  if (old) {
+    for (const [id, request] of pending) if (request.tabId === tabId) pending.delete(id);
+  }
+  if (rec) recordingTabs.set(tabId, rec);
+  else recordingTabs.delete(tabId);
+}
 const ready = chrome.storage.session.get(null).then((all) => {
   for (const [k, v] of Object.entries(all)) {
-    if (k.startsWith('rec:') && (v.mode === 'continuous' || Date.now() < v.startedAt + MAX_MINUTES * 60000)) recordingTabs.add(Number(k.slice(4)));
+    if (k.startsWith('rec:')) updateNetworkOwner(Number(k.slice(4)), v);
   }
 });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'session') return;
   for (const [k, { newValue }] of Object.entries(changes)) {
-    if (!k.startsWith('rec:')) continue;
-    const tabId = Number(k.slice(4));
-    if (newValue) recordingTabs.add(tabId); else recordingTabs.delete(tabId);
+    if (k.startsWith('rec:')) updateNetworkOwner(Number(k.slice(4)), newValue);
   }
 });
 
@@ -181,14 +228,20 @@ function headerObject(list) {
   return out;
 }
 
-const pending = new Map();
 const netBuffer = new Map();
 let flushTimer;
 
 export async function onBeforeRequest(d) {
   await ready;
-  if (!recordingTabs.has(d.tabId)) return;
-  pending.set(d.requestId, {
+  const rec = recordingTabs.get(d.tabId);
+  if (!rec || d.timeStamp < rec.startedAt || (rec.mode === 'manual' && d.timeStamp >= rec.startedAt + MAX_MINUTES * 60000)) return;
+  if (rec.mode === 'continuous') {
+    if (d.type === 'main_frame') {
+      pending.delete(d.requestId);
+      if (new URL(d.url).origin !== rec.origin) return;
+    } else if (d.frameId === 0 && d.initiator && d.initiator !== rec.origin) return;
+  }
+  pending.set(d.requestId, { tabId: d.tabId,
     t: Math.round(d.timeStamp), method: d.method, url: redactUrl(d.url), type: d.type,
     inFrame: d.frameId !== 0, initiator: d.initiator,
   });
@@ -214,6 +267,7 @@ function finish(d, extra) {
   const p = pending.get(d.requestId);
   if (!p) return;
   pending.delete(d.requestId);
+  if (p.tabId !== d.tabId) return;
   const entry = { ...p, ...extra, duration: Math.round(d.timeStamp - p.t) };
   entry.failed = Boolean(entry.error) || entry.status >= 400;
   // Headers are only worth keeping for the requests that went wrong.
@@ -221,12 +275,12 @@ function finish(d, extra) {
   else { delete entry.requestHeaders; delete entry.responseHeaders; }
   if (!netBuffer.has(d.tabId)) netBuffer.set(d.tabId, []);
   netBuffer.get(d.tabId).push(entry);
-  clearTimeout(flushTimer);
-  flushTimer = setTimeout(flushNetwork, 1000);
+  if (!flushTimer) flushTimer = setTimeout(() => flushNetwork().catch(() => {}), 1000);
 }
 
 export function flushNetwork() {
   clearTimeout(flushTimer);
+  flushTimer = undefined;
   return enqueue(async () => {
     for (const [tabId, entries] of netBuffer) {
       netBuffer.delete(tabId);
@@ -273,21 +327,62 @@ export function handleTick(tab, { heapUsed, heapLimit, device }) {
 
 // ---------- events handed over by unloading pages ----------
 
+export const countsOf = (events) => ({
+  actions: events.filter((e) => e.type === 'action').length,
+  errors: events.filter((e) => ['error', 'rejection', 'resource-error'].includes(e.type) || (e.type === 'console' && e.level === 'error')).length,
+  failedRequests: events.filter((e) => e.type === 'network' && (!e.status || e.status >= 400 || e.bizError)).length,
+});
+
+export async function getHandoverCounts(tabId, startedAt) {
+  const saved = await getOne(KEY.handoverCounts(tabId));
+  return saved?.startedAt === startedAt ? saved?.counts : null;
+}
+
 export function handleHandover(tab, frameId, { events, isTop, url, title }) {
   return enqueue(async () => {
     // Accept them while the tab records, or (stopped, not yet exported) while it belongs to the session.
     const rec = await getRecording(tab.id);
-    const session = await getSession();
+    const session = rec ? null : await getSession();
     const startedAt = rec?.startedAt ?? (!session?.recovered && session?.tabs[tab.id] ? session.startedAt : null);
     if (startedAt == null) return;
+    if (!Array.isArray(events)) return;
+    isTop = frameId === 0;
+    if (isTop && rec?.mode === 'continuous') {
+      try { if (new URL(url).origin !== rec.origin) return; } catch { return; }
+    }
     const saved = await getOne(KEY.handover(tab.id), { events: [], page: null });
     const known = new Set(saved.events.map((e) => e.id));
     for (const e of events) {
-      if (e.t < startedAt || known.has(e.id)) continue;
+      if (!e || typeof e.id !== 'string' || !Number.isFinite(e.t) || e.t < startedAt || known.has(e.id)) continue;
+      known.add(e.id);
       saved.events.push(isTop ? e : { ...e, frame: url });
     }
-    if (isTop && frameId === 0) saved.page = { url, title };
-    await local.set({ [KEY.handover(tab.id)]: saved });
+    // Reloads and subframes share a per-tab budget, independent of how many
+    // documents were visited. Keep failures and actions ahead of routine logs.
+    const sizes = saved.events.map(e => JSON.stringify(e).length * 2);
+    let bytes = sizes.reduce((total, n) => total + n, 0);
+    let count = sizes.length;
+    for (const priority of [false, true]) {
+      for (let i = 0; i < saved.events.length && (bytes > 10 * 1024 * 1024 || count > 10000); i++) {
+        const e = saved.events[i];
+        if (!e) continue;
+        const routine = (e.type === 'console' && ['log','info','debug'].includes(e.level)) ||
+          (e.type === 'network' && e.status > 0 && e.status < 400 && !e.bizError);
+        if (!priority && !routine) continue;
+        saved.events[i] = null;
+        bytes -= sizes[i];
+        count--;
+      }
+    }
+    saved.dropped = (saved.dropped || 0) + (saved.events.length - count);
+    saved.events = saved.events.filter(Boolean);
+    if (isTop) saved.page = { url, title };
+    const counts = { ...countsOf(saved.events), requests: saved.events.filter(e => e.type === 'network').length,
+      events: count, bytes };
+    await local.set({
+      [KEY.handover(tab.id)]: saved,
+      [KEY.handoverCounts(tab.id)]: { startedAt, counts },
+    });
   });
 }
 
@@ -333,17 +428,21 @@ export const listSegments = (origin) => getOne(KEY.segments(origin), []);
 export function saveSegment(origin, segment) {
   return enqueue(async () => {
     const { shots, ...data } = segment;
-    const index = (await getOne(KEY.segments(origin), [])).filter(s => s.id !== segment.id);
+    const previous = await getOne(KEY.segments(origin), []);
+    const existing = previous.some(s => s.id === segment.id) ? await getOne(KEY.segment(segment.id), null) : null;
+    const index = previous.filter(s => s.id !== segment.id);
     index.push({ id: segment.id, tabId: segment.tabId, startedAt: segment.startedAt, endedAt: segment.endedAt, title: segment.meta?.title, counts: segment.counts });
     index.sort((a, b) => a.startedAt - b.startedAt);
-    const removed = index.splice(0, Math.max(0, index.length - MAX_SEGMENTS));
-    const cutoff = (segment.endedAt || Date.now()) - CONTINUOUS_KEEP_MINUTES * 60000;
-    while (index.length && index[0].endedAt < cutoff) removed.push(index.shift());
+    const cutoff = Math.max(...index.map(s => s.endedAt)) - CONTINUOUS_KEEP_MINUTES * 60000;
+    const kept = index.filter(s => s.endedAt >= cutoff).slice(-MAX_SEGMENTS);
+    const removed = index.filter(s => !kept.includes(s));
     await local.set({
-      [KEY.segments(origin)]: index,
+      [KEY.segments(origin)]: kept,
       [KEY.segment(segment.id)]: { ...data, shots: shots.map(({ dataUrl, ...s }) => s) },
       ...Object.fromEntries(shots.map((s) => [KEY.segmentShot(segment.id, s.id), s.dataUrl])),
     });
+    const stale = existing?.shots?.filter(old => !shots.some(s => s.id === old.id)) || [];
+    if (stale.length) await local.remove(stale.map(s => KEY.segmentShot(segment.id, s.id)));
     for (const old of removed) await removeSegmentData(old.id);
   });
 }

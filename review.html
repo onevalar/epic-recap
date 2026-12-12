@@ -8,70 +8,127 @@
   <link rel="stylesheet" href="review.css">
 </head>
 <body class="review-page">
-  <header class="review-header"><div class="brand"><img src="assets/07f59.png" width="24" height="24" alt=""><span>Recap</span></div><span class="small muted">仅在本机处理，不会上传</span></header>
+  <header class="review-header">
+    <div class="brand"><img src="assets/07f59.png" width="24" height="24" alt="">Recap</div>
+    <span class="small muted">仅在本机处理</span>
+    <button id="return" class="btn text" type="button">返回原页面</button>
+  </header>
   <main class="review-main">
-    <div class="review-title"><div><h1>检查后，再分享</h1><p id="period" class="muted">正在读取已保存的记录…</p></div><button id="return" class="btn secondary" type="button">返回记录</button></div>
+    <div class="review-title">
+      <div>
+        <h1>检查报告</h1>
+        <p id="period" class="muted">正在读取记录…</p>
+      </div>
+      <nav id="jump-links" aria-label="跳转" hidden>
+        <a href="#report-title">报告预览</a>
+        <a id="jump-media" href="#attachments-title">截图与视频</a>
+        <a id="jump-export" href="#confirm-export">确认导出</a>
+      </nav>
+    </div>
+    <div id="range-picker" class="range-picker" hidden>
+      <span class="small muted">导出范围</span>
+      <div class="segmented" role="group" aria-label="持续录制导出范围">
+        <button type="button" data-minutes="5" aria-pressed="false">最近 5 分钟</button>
+        <button type="button" data-minutes="15" aria-pressed="false">最近 15 分钟</button>
+        <button type="button" data-minutes="30" aria-pressed="true">最近 30 分钟</button>
+      </div>
+    </div>
+    <p id="editing-again" class="message warning" hidden>关闭检查页或重启浏览器会丢失修改。请先重新导出，原 ZIP 会保留。</p>
+    <p id="range-status" role="status" class="small muted" hidden></p>
     <p id="error" class="message" role="alert" hidden></p>
     <div id="content" hidden>
       <div class="review-columns">
         <section class="review-settings" aria-labelledby="description-title">
-          <h2 id="description-title">补充问题说明</h2>
-          <label for="note">发生了什么 <span class="muted">（可选）</span></label>
-          <textarea id="note" placeholder="例如：点击保存后一直转圈" maxlength="10000"></textarea>
-          <label for="expected">预期怎样 <span class="muted">（可选）</span></label>
-          <textarea id="expected" placeholder="例如：保存成功并返回列表" maxlength="10000"></textarea>
-          <h2>检查隐私</h2>
-          <p class="small muted">已自动隐藏部分密码、密钥、手机号和邮箱，但不能保证全部识别。请检查右侧报告和准备附带的画面。</p>
-          <label class="check-line"><input id="include-bodies" type="checkbox"><span>附带请求与响应正文<br><small class="muted">有助排查接口问题，也可能包含业务数据</small></span></label>
-          <label for="redactions">额外隐藏的文字 <span class="muted">（每行一项）</span></label>
-          <textarea id="redactions" placeholder="例如：客户名称、内部项目代号" maxlength="10000" aria-describedby="redactions-help"></textarea>
-          <p id="redactions-help" class="small muted">应用到报告、网络清单和文件名，不会自动遮挡图片或视频。</p>
-          <p id="save-status" class="small muted" role="status"></p>
+          <h2 id="description-title" tabindex="-1">问题说明 <small class="muted">选填</small></h2>
+          <label for="note">遇到了什么问题？</label>
+          <textarea id="note" placeholder="点保存后一直转圈" maxlength="10000"></textarea>
+          <label for="expected">预期结果</label>
+          <textarea id="expected" placeholder="保存后回到列表" maxlength="10000"></textarea>
+          <div id="markers-section" class="markers-section" hidden>
+            <h2>问题标记</h2>
+            <div id="markers-list" class="markers-list"></div>
+          </div>
+          <h2>隐私</h2>
+          <p id="redactions-help" class="small muted">自动隐藏可能有遗漏，截图和视频需单独检查。</p>
+          <label for="redactions">隐藏文字 <small class="muted">每行一项</small></label>
+          <textarea id="redactions" placeholder="客户名&#10;项目名" maxlength="10000" aria-describedby="redactions-help"></textarea>
+          <label class="check-line compact-check"><input id="remember-redactions" type="checkbox"><span>在本机记住隐藏词</span></label>
+          <label class="check-line compact-check"><input id="include-bodies" type="checkbox" aria-describedby="body-warning"><span>附带请求和响应正文</span></label>
+          <p id="body-warning" class="small error">正文可能包含敏感数据。</p>
+          <p id="remember-status" class="small muted" role="status" hidden></p>
+          <p id="save-status" class="sr-only" role="status"></p>
           <button id="retry-save" class="btn secondary" type="button" hidden>重试保存</button>
         </section>
-        <section class="report-section" aria-labelledby="report-title">
-          <div class="section-title"><h2 id="report-title">报告预览</h2>
-            <div class="segmented" role="group" aria-label="预览方式"><button id="show-rendered" type="button" aria-pressed="true">排版</button><button id="show-raw" type="button" aria-pressed="false">原文</button></div></div>
-          <p class="small muted">即将导出的报告，修改左侧内容后实时更新。<span id="file-count"></span></p>
-          <p id="preview-status" class="small muted" role="status"></p>
+        <section id="report-section" class="report-section" aria-labelledby="report-title">
+          <div class="section-title">
+            <h2 id="report-title" tabindex="-1">报告预览</h2>
+            <div class="preview-navigation">
+              <select id="report-jump" aria-label="跳至报告章节" aria-controls="report-view" hidden></select>
+              <div class="segmented" role="group" aria-label="预览方式"><button id="show-rendered" type="button" aria-pressed="true">排版</button><button id="show-raw" type="button" aria-pressed="false">原文</button></div>
+            </div>
+          </div>
+          <p id="preview-status" class="sr-only" role="status"></p>
           <button id="retry-preview" class="btn secondary" type="button" hidden>重试更新预览</button>
           <div id="report-view" class="report-box markdown" tabindex="0" aria-label="报告排版预览"></div>
           <pre id="report" class="report-box" tabindex="0" aria-label="报告原文" hidden></pre>
-          <details><summary>查看导出文件清单</summary><ul id="file-list"></ul></details>
+          <details id="network-details" hidden><summary>网络请求（CSV）</summary>
+            <pre id="network-preview" class="report-box" tabindex="0" aria-label="网络请求清单原文"></pre>
+          </details>
+          <details id="ai-details" hidden><summary>给 AI 的说明（另行复制）</summary>
+            <pre id="ai-preview" class="report-box" tabindex="0" aria-label="给 AI 的说明"></pre>
+          </details>
+          <details><summary>导出文件 <span class="muted" id="file-count"></span></summary><ul id="file-list"></ul></details>
         </section>
       </div>
       <section class="attachments" aria-labelledby="attachments-title">
-        <div class="section-title"><h2 id="attachments-title">选择要附带的画面</h2><span id="attachment-count" class="small muted"></span></div>
-        <p class="muted">截图与视频默认不附带。逐项检查后勾选；截图可遮挡，视频含页面声音，不能自动打码。</p>
+        <div class="section-title">
+          <h2 id="attachments-title" tabindex="-1"><strong id="media-heading">截图与视频</strong> <span id="attachment-count" class="small muted"></span></h2>
+          <div id="media-controls" class="inline-actions" hidden>
+            <label class="check-line"><input id="only-selected" type="checkbox">只看已选</label>
+            <button class="btn-link" type="button" id="clear-selection">清空选择</button>
+          </div>
+        </div>
+        <p class="small muted" id="media-help">只导出勾选的附件</p>
         <div id="media-list" class="media-grid"></div>
       </section>
       <section id="result" class="export-result" hidden aria-labelledby="result-title">
-        <h2 id="result-title" tabindex="-1">ZIP 已保存，这次录制已结束</h2><p id="result-path" class="folder"></p>
-        <div class="inline-actions"><button id="show-folder" class="btn secondary" type="button">打开文件夹</button><button id="copy-ai" class="btn secondary" type="button">复制给 AI 的说明</button></div>
-        <p class="small muted">发送 ZIP 或解压后的文件，并附上问题说明。不会自动发送给任何人。</p>
+        <h2 id="result-title" tabindex="-1">ZIP 已保存</h2><p id="result-path" class="folder"></p>
+        <div class="inline-actions"><button id="show-folder" class="btn secondary" type="button">打开文件夹</button><button id="copy-ai" class="btn secondary" type="button">复制给 AI 的说明</button><button id="reopen-review" class="btn secondary" type="button">继续编辑</button></div>
+        <p id="result-help" class="small muted">关闭全部检查页、重启浏览器或开始新录制后，无法再编辑这份报告。</p>
+        <p id="result-error" class="message" role="alert" hidden></p>
       </section>
-      <footer class="review-footer">
-        <label class="check-line"><input id="reviewed" type="checkbox"><span>我已检查报告和所选附件，确认适合分享</span></label>
-        <div class="inline-actions"><p class="footer-summary small muted"><span id="footer-summary"></span> <a href="#attachments-title">检查附件</a></p><button id="retry" class="btn secondary" type="button" hidden>重试上次导出</button><button id="export" class="btn primary" type="button" disabled>导出 ZIP</button></div>
+      <footer id="confirm-export" tabindex="-1" class="review-footer">
+        <p id="export-hint" class="small muted" hidden></p>
+        <label class="check-line"><input id="reviewed" type="checkbox"><span>我已检查报告和附件，可以分享</span></label>
+        <div class="inline-actions"><p class="footer-summary small muted"><a id="footer-summary" href="#attachments-title"></a></p><button id="retry" class="btn secondary" type="button" hidden>重试上次导出</button><button id="export" class="btn primary" type="button" disabled>导出 ZIP</button></div>
       </footer>
     </div>
     <p id="announcements" class="sr-only" role="status"></p>
   </main>
   <dialog id="image-editor" aria-labelledby="editor-title">
-    <div class="section-title"><h2 id="editor-title">遮挡敏感内容</h2><button id="close-editor" class="btn secondary" type="button">取消</button></div>
+    <div class="section-title"><h2 id="editor-title">截图预览</h2><button id="close-editor" class="btn secondary" type="button">取消</button></div>
     <p id="editor-error" class="message" role="alert" hidden></p>
-    <p id="editor-help" class="small muted">在图片上拖动，即可盖上不透明遮挡；导出时只包含遮挡后的图片。</p>
-    <canvas id="editor-canvas" aria-label="截图遮挡画布" aria-describedby="editor-help" tabindex="0"></canvas>
-    <details id="precise"><summary class="small">按百分比精确输入选区</summary><div class="rectangle-controls">
+    <p id="editor-help" class="small muted">拖动鼠标遮挡敏感内容</p>
+    <div class="editor-toolbar"><div class="segmented" role="group" aria-label="画面缩放"><button type="button" data-zoom="fit" aria-pressed="true">适应窗口</button><button type="button" data-zoom="100" aria-pressed="false">100%</button><button type="button" data-zoom="150" aria-pressed="false">150%</button></div></div>
+    <div id="editor-viewport" class="editor-viewport"><canvas id="editor-canvas" aria-label="截图遮挡画布" aria-describedby="editor-help" tabindex="0"></canvas></div>
+    <details id="precise"><summary class="small">精确选区</summary><div class="rectangle-controls">
       <label>左侧 %<input id="rect-x" type="number" min="0" max="99" value="0" required></label>
       <label>顶部 %<input id="rect-y" type="number" min="0" max="99" value="0" required></label>
       <label>宽度 %<input id="rect-w" type="number" min="1" max="100" value="25" required></label>
       <label>高度 %<input id="rect-h" type="number" min="1" max="100" value="25" required></label>
       <button id="mask-rectangle" class="btn secondary" type="button">遮挡选区</button>
     </div></details>
-    <p id="editor-status" class="small muted" role="status"></p>
-    <div class="editor-actions"><div class="inline-actions"><button id="undo-mask" class="btn secondary" type="button" disabled>撤销</button><button id="reset-image" class="btn quiet" type="button">还原原图</button></div><button id="save-image" class="btn primary" type="button">保存遮挡并加入导出</button></div>
+    <p id="editor-status" class="sr-only" role="status"></p>
+    <div class="editor-actions"><div class="inline-actions"><button id="undo-mask" class="btn secondary" type="button" disabled>撤销</button><button id="reset-image" class="btn quiet" type="button">恢复原图</button></div><button id="save-image" class="btn primary" type="button">保存并选中</button></div>
+    <div id="discard-confirm" role="group" aria-label="未保存的遮挡" hidden>
+      <p>放弃未保存的遮挡？</p>
+      <div class="inline-actions">
+        <button id="continue-edit" class="btn secondary" type="button">继续编辑</button>
+        <button id="discard-edit" class="btn danger" type="button">放弃修改</button>
+      </div>
+    </div>
   </dialog>
+  <script src="privacy.js"></script>
   <script type="module" src="review.js"></script>
 </body>
 </html>

@@ -1,15 +1,21 @@
-// Runs in the extension's isolated world next to hook.js. Forwards the page's
-// signals (screenshot requests, performance ticks, hand-offs) to the service
-// worker, and lets pages of a continuously recorded site join the recording.
+// Only forward collector signals. Extension commands come from the popup or
+// review page, never from events dispatched by the website.
 document.addEventListener('__epicTS:signal', (e) => {
   try {
-    chrome.runtime.sendMessage(JSON.parse(e.detail)).catch(() => {});
+    const msg = JSON.parse(e.detail);
+    if (!['shot', 'tick', 'flush'].includes(msg?.type) || msg.target) return;
+    if (msg.type === 'shot' && (typeof msg.id !== 'string' || !/^[a-z0-9]{1,32}$/.test(msg.id))) return;
+    if (msg.type === 'flush' && !Array.isArray(msg.events)) return;
+    chrome.runtime.sendMessage({ ...msg, marker: false }).catch(() => {});
   } catch {}
 });
 
-(async () => {
+async function joinRecording() {
   try {
     const rec = await chrome.runtime.sendMessage({ type: 'hello' });
     if (rec) document.dispatchEvent(new CustomEvent('__epicTS:control', { detail: JSON.stringify(rec) }));
   } catch {}
-})();
+}
+joinRecording();
+// A restored page must ask again: the previous recording may have ended.
+addEventListener('pageshow', e => { if (e.persisted) joinRecording(); });

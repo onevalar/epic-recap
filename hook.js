@@ -1,8 +1,8 @@
 // Runs inside the page itself (MAIN world) before the app's own code, so it can
 // wrap console / fetch / XHR and watch user actions. The hooks stay passive until
 // the extension calls start(); recording then stops on stop() or after
-// MAX_DURATION. Events live in memory (bounded by count and size) and are handed
-// to the next page via sessionStorage only while navigating, so they survive reloads.
+// MAX_DURATION. On navigation, hand off to the extension without copying
+// logs or request bodies into the website's storage.
 (() => {
   if (window.__epicTS) return;
 
@@ -13,10 +13,6 @@
   const BODY_LIMIT = 50000;
   // The report only shows the latest successful responses, so older ones drop their body.
   const KEEP_OK_BODIES = 30;
-  // Same-origin iframes share sessionStorage with the top page, so each frame needs its own key.
-  const STORE_KEY = window === top ? '__epicTS' : `__epicTS:${location.pathname}`;
-  // The recording flag, by contrast, is shared by every same-origin frame in the tab.
-  const REC_KEY = '__epicTS:rec';
   const { MASK, SENSITIVE, redactText, redactValue: redactDeep } = globalThis.__epicRecapPrivacy;
 
   const now = () => Date.now();
@@ -75,13 +71,6 @@
   let autoStopTimer;
   const isContinuous = () => rec?.mode === 'continuous';
 
-  function readRec() {
-    try { return JSON.parse(sessionStorage.getItem(REC_KEY)); } catch { return null; }
-  }
-  function writeRec() {
-    try { sessionStorage.setItem(REC_KEY, JSON.stringify(rec)); } catch {}
-  }
-
   function isRecording() {
     if (!rec || rec.stoppedAt) return false;
     if (!isContinuous() && now() >= rec.startedAt + MAX_DURATION) { stop('auto'); return false; }
@@ -95,11 +84,12 @@
 
   function stop(reason) {
     if (!rec || rec.stoppedAt) return;
+    flushPendingInput();
     const stoppedAt = isContinuous() ? now() : Math.min(now(), rec.startedAt + MAX_DURATION);
     if (window === top) record('recording', { action: 'stop', mode: rec.mode, reason, t: stoppedAt });
     rec = { ...rec, stoppedAt, stopReason: reason };
-    writeRec();
     clearTimeout(autoStopTimer);
+    clearTimeout(tickTimer);
     unwrapConsole();
   }
 
@@ -128,7 +118,7 @@
   let lastProblemShotAt = 0;
   // Ask for a screenshot `delay` ms after `entry`, so it shows the outcome of that moment.
   function requestShot(entry, delay, problem = false) {
-    if (!entry) return;
+    if (!entry || !sizes.has(entry)) return;
     const t = now();
     if (problem ? t - lastProblemShotAt < 2000 : t - lastShotAt < 1000) return;
     lastShotAt = t;
@@ -136,7 +126,8 @@
     const id = t.toString(36) + Math.random().toString(36).slice(2, 6);
     entry.shot = id;
     track(entry);
-    setTimeout(() => { if (isRecording()) signal('shot', { id, problem }); }, delay);
+    const owner = rec;
+    setTimeout(() => { if (rec === owner && isRecording()) signal('shot', { id, problem, startedAt: owner.startedAt }); }, delay);
   }
 
   function deviceInfo() {
@@ -172,38 +163,33 @@
     }
   }
 
-  // The extension, not a restored page's sessionStorage, decides whether to resume.
-  // This also prevents a browser restart from silently recording without a badge.
-  rec = null;
-  scheduleAutoStop();
-  setTimeout(tick, 1000);
+  function resetEvents() {
+    events = [];
+    totalBytes = 0;
+    dropped = 0;
+    okBodies.length = 0;
+    pendingInput = null;
+    lastRecordedValue = new WeakMap();
+  }
 
-  // Pick up what the previous page in this tab handed over, and remove it from
-  // sessionStorage right away so it never sits on the app's own storage quota.
-  try {
-    const saved = sessionStorage.getItem(STORE_KEY);
-    if (saved) {
-      sessionStorage.removeItem(STORE_KEY);
-      for (const e of JSON.parse(saved)) { events.push(e); track(e); keepBody(e); }
-      prune();
-    }
-  } catch {}
+  function clear(startedAt) {
+    if (!rec || rec.startedAt !== startedAt) return;
+    clearTimeout(autoStopTimer);
+    clearTimeout(tickTimer);
+    unwrapConsole();
+    rec = null;
+    resetEvents();
+  }
 
   addEventListener('pagehide', () => {
-    // The tab may be closing or leaving the site, so also hand the events to the
-    // extension, which keeps them until the recording is exported or discarded.
-    if (rec && events.length) {
-      signal('flush', { events, isTop: window === top, url: redactUrl(location.href), title: document.title });
+    if (!rec) return;
+    flushPendingInput();
+    if (events.length) {
+      signal('flush', { events, isTop: window === top, url: redactUrl(location.href), title: redactText(document.title) });
     }
-    let list = events;
-    while (list.length) {
-      try { sessionStorage.setItem(STORE_KEY, JSON.stringify(list)); return; } catch {}
-      list = list.slice(Math.ceil(list.length / 2)); // over quota: hand over the newer half
-    }
-  });
-  // Back/forward cache restored this page with its memory intact: the hand-over copy isn't needed.
-  addEventListener('pageshow', (e) => {
-    if (e.persisted) try { sessionStorage.removeItem(STORE_KEY); } catch {}
+    // Back/forward cache can keep this page alive after the user stops.
+    // bridge.js asks the extension whether to rejoin on restoration.
+    clear(rec.startedAt);
   });
 
   // ---------- value formatting & masking ----------
@@ -244,7 +230,7 @@
     if (body instanceof URLSearchParams) return clip(redactText(body.toString()), BODY_LIMIT);
     if (body instanceof FormData) {
       const parts = [];
-      body.forEach((v, k) => parts.push(`${k}=${SENSITIVE.test(k) ? MASK : typeof v === 'string' ? v : `[文件 ${v.name}, ${v.size} 字节]`}`));
+      body.forEach((v, k) => parts.push(`${k}=${SENSITIVE.test(k) ? MASK : typeof v === 'string' ? redactText(v) : `[文件 ${redactText(v.name)}, ${v.size} 字节]`}`));
       return clip(parts.join('&'), BODY_LIMIT);
     }
     if (body instanceof Blob) return `[二进制 ${body.type || '未知类型'}, ${body.size} 字节]`;
@@ -263,7 +249,7 @@
         if (typeof v === 'function') return `[函数 ${v.name || '匿名'}]`;
         return v;
       });
-    } catch { return String(arg); }
+    } catch { return redactText(String(arg)); }
   }
 
   // ---------- console & errors ----------
@@ -307,15 +293,15 @@
       return;
     }
     requestShot(push('error', {
-      message: e.message || String(e.error),
-      source: e.filename ? `${e.filename}:${e.lineno}:${e.colno}` : '',
-      stack: e.error?.stack || '',
+      message: redactText(e.message || String(e.error)),
+      source: e.filename ? `${redactUrl(e.filename)}:${e.lineno}:${e.colno}` : '',
+      stack: redactText(e.error?.stack || ''),
     }), 300, true);
   }, true);
 
   addEventListener('unhandledrejection', (e) => {
     const r = e.reason;
-    requestShot(push('rejection', { message: r instanceof Error ? `${r.name}: ${r.message}` : formatArg(r), stack: r?.stack || '' }), 300, true);
+    requestShot(push('rejection', { message: r instanceof Error ? redactText(`${r.name}: ${r.message}`) : formatArg(r), stack: redactText(r?.stack || '') }), 300, true);
   });
 
   // Main-thread freezes the user would feel as lag. Same-origin iframes share the
@@ -360,11 +346,34 @@
     return null;
   }
 
+  // Never buffer an entire large or streaming response for diagnostics.
+  // Omit oversized bodies rather than masking only a partial JSON document.
+  const MAX_RESPONSE_BYTES = BODY_LIMIT * 4;
+  const OVERSIZE = '[响应过大，未记录正文]';
+  async function readResponse(res, owner) {
+    if (Number(res.headers.get('content-length')) > MAX_RESPONSE_BYTES) return OVERSIZE;
+    const reader = res.clone().body?.getReader();
+    if (!reader) return '';
+    const decoder = new TextDecoder();
+    let bytes = 0, text = '';
+    try {
+      while (owner === rec && !owner.stoppedAt) {
+        const { done, value } = await reader.read();
+        if (done) return text + decoder.decode();
+        bytes += value.byteLength;
+        if (bytes > MAX_RESPONSE_BYTES) return OVERSIZE;
+        text += decoder.decode(value, { stream: true });
+      }
+    } finally {
+      reader.cancel().catch(() => {});
+    }
+  }
+
   const originalFetch = window.fetch;
   if (originalFetch) {
     window.fetch = function (input, init) {
       if (!isRecording()) return originalFetch.apply(this, arguments);
-      const start = now();
+      const start = now(), owner = rec;
       const isRequest = typeof Request !== 'undefined' && input instanceof Request;
       const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
       const entry = {
@@ -376,6 +385,7 @@
       };
       const promise = originalFetch.apply(this, arguments);
       promise.then((res) => {
+        if (rec !== owner || !isRecording()) return;
         const e = push('network', {
           ...entry, t: start, status: res.status, statusText: res.statusText,
           duration: now() - start, responseHeaders: redactHeaders(headersToObject(res.headers)),
@@ -384,10 +394,11 @@
         if (res.status >= 400) requestShot(e, 300, true);
         const type = res.headers.get('content-type') || '';
         if (READABLE.test(type) && !/event-stream/i.test(type)) {
-          res.clone().text().then((text) => {
-            if (!sizes.has(e)) return; // already pruned
-            e.responseBody = clip(redactText(text), BODY_LIMIT);
-            const biz = res.status < 400 && bizFailure(redactText(text));
+          readResponse(res, owner).then((text) => {
+            if (rec !== owner || !isRecording() || !sizes.has(e) || text == null) return;
+            const safe = redactText(text);
+            e.responseBody = clip(safe, BODY_LIMIT);
+            const biz = res.status < 400 && bizFailure(safe);
             if (biz) { e.bizError = biz; requestShot(e, 300, true); }
             track(e);
             keepBody(e);
@@ -397,7 +408,8 @@
           e.responseBody = `[${type}，未记录内容]`;
         }
       }, (err) => {
-        requestShot(push('network', { ...entry, t: start, status: 0, error: String(err?.message || err), duration: now() - start }), 300, true);
+        if (rec !== owner) return;
+        requestShot(push('network', { ...entry, t: start, status: 0, error: redactText(String(err?.message || err)), duration: now() - start }), 300, true);
       });
       return promise;
     };
@@ -408,39 +420,56 @@
   const xSend = XHR.send;
   const xSetHeader = XHR.setRequestHeader;
 
+  const xhrState = new WeakMap();
   XHR.open = function (method, url) {
-    this.__epicTS = { method: String(method).toUpperCase(), url: redactUrl(url), headers: {} };
+    if (isRecording()) xhrState.set(this, { method: String(method).toUpperCase(), url: redactUrl(url), headers: {} });
+    else xhrState.delete(this);
     return xOpen.apply(this, arguments);
   };
   XHR.setRequestHeader = function (k, v) {
-    if (this.__epicTS) this.__epicTS.headers[k] = v;
+    const info = xhrState.get(this);
+    if (info && isRecording()) info.headers[k] = SENSITIVE.test(k) ? MASK : redactText(String(v));
     return xSetHeader.apply(this, arguments);
   };
   XHR.send = function (body) {
-    const info = this.__epicTS;
+    const info = xhrState.get(this);
     if (info && isRecording()) {
-      const start = now();
+      const start = now(), owner = rec;
       const requestBody = bodyToText(body);
-      this.addEventListener('loadend', () => {
-        if (!isRecording()) return;
+      // A site's load handler can immediately reopen this XHR. Read the
+      // completed response before that callback, and detach both listeners.
+      const onStateChange = () => { if (this.readyState === 4) complete(); };
+      const complete = () => {
+        this.removeEventListener('readystatechange', onStateChange, true);
+        this.removeEventListener('loadend', complete, true);
+        if (rec !== owner || xhrState.get(this) !== info || !isRecording()) return;
         let responseBody = '';
         try {
           if (this.responseType === '' || this.responseType === 'text') responseBody = this.responseText;
           else if (this.responseType === 'json') responseBody = JSON.stringify(this.response);
           else responseBody = `[${this.responseType}，未记录内容]`;
         } catch {}
+        responseBody = responseBody.length > MAX_RESPONSE_BYTES ? OVERSIZE : redactText(responseBody);
         const entry = push('network', {
           kind: 'xhr', t: start, method: info.method, url: info.url,
           status: this.status, statusText: this.statusText, duration: now() - start,
           error: this.status === 0 ? '请求未完成（网络错误、跨域被拦截或被取消）' : undefined,
           requestHeaders: redactHeaders(info.headers), requestBody,
           responseHeaders: redactHeaders(parseRawHeaders(this.getAllResponseHeaders())),
-          responseBody: clip(redactText(responseBody), BODY_LIMIT),
-          bizError: this.status > 0 && this.status < 400 ? bizFailure(redactText(responseBody)) || undefined : undefined,
+          responseBody: clip(responseBody, BODY_LIMIT),
+          bizError: this.status > 0 && this.status < 400 ? bizFailure(responseBody) || undefined : undefined,
         });
         keepBody(entry);
         if (!this.status || this.status >= 400 || entry?.bizError) requestShot(entry, 300, true);
-      });
+      };
+      this.addEventListener('readystatechange', onStateChange, true);
+      this.addEventListener('loadend', complete, true);
+      try { return xSend.apply(this, arguments); }
+      catch (err) {
+        this.removeEventListener('readystatechange', onStateChange, true);
+        this.removeEventListener('loadend', complete, true);
+        throw err;
+      }
     }
     return xSend.apply(this, arguments);
   };
@@ -451,6 +480,36 @@
 
   function textOf(el) {
     return (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  const ICON_HINTS = [
+    [/\b(close|dismiss)\b/i, '关闭'],
+    [/\b(delete|remove|trash)\b/i, '删除'],
+    [/\b(edit|modify|pencil)\b/i, '编辑'],
+    [/\b(search|find)\b/i, '搜索'],
+    [/\b(refresh|reload)\b/i, '刷新'],
+    [/\b(copy)\b/i, '复制'],
+    [/\b(add|plus|create)\b/i, '新增'],
+    [/\b(more|ellipsis)\b/i, '更多'],
+  ];
+  const GENERIC_LABELS = new Set(['关闭', '删除', '编辑', '搜索', '刷新', '复制', '新增', '更多']);
+
+  function iconHint(el) {
+    const names = [typeof el.className === 'string' ? el.className : el.getAttribute('class') || ''];
+    const childIcon = el.querySelector?.('svg,i,span[class]');
+    if (childIcon) names.push(typeof childIcon.className === 'string' ? childIcon.className : childIcon.getAttribute('class') || '');
+    const joined = names.join(' ');
+    for (const [pattern, text] of ICON_HINTS) if (pattern.test(joined)) return text;
+    return '';
+  }
+
+  function containerContext(el) {
+    const host = el.closest?.('dialog,[role=dialog],tr,form,section,article,nav,header');
+    if (!host || host === el) return '';
+    const title = host.getAttribute('aria-label')
+      || textOf(host.querySelector?.('h1,h2,h3,h4,th,legend') || { textContent: '' });
+    const clean = redactText(title).trim();
+    return clean ? `（位于「${clip(clean, 16)}」）` : '';
   }
 
   function describe(el) {
@@ -469,8 +528,9 @@
     else if (role === 'option') kind = '选项';
 
     if (tag === 'form') kind = '表单';
-    const isField = ['input', 'textarea', 'select', 'form'].includes(tag);
-    const label = el.getAttribute('aria-label')
+    const isField = el.isContentEditable || ['input', 'textarea', 'select', 'form'].includes(tag);
+    if (el.isContentEditable) kind = '文本框';
+    let label = el.getAttribute('aria-label')
       || (el.labels && el.labels[0] && textOf(el.labels[0]))
       || el.getAttribute('placeholder')
       || el.getAttribute('title')
@@ -478,22 +538,78 @@
       || el.getAttribute('name')
       || el.getAttribute('alt')
       || '';
-    const id = el.id ? ` #${el.id}` : '';
-    return `${kind}${label ? `「${clip(label, 40)}」` : ''}${id}`;
+    if (!label) {
+      label = el.querySelector?.('img[alt]')?.getAttribute('alt')
+        || textOf(el.querySelector?.('svg title') || { textContent: '' })
+        || el.querySelector?.('[aria-label]')?.getAttribute('aria-label')
+        || el.getAttribute('data-testid')
+        || el.getAttribute('data-test')
+        || el.getAttribute('data-action')
+        || iconHint(el)
+        || '';
+    }
+    if (label) label = redactText(label);
+    const id = el.id ? ` #${clip(redactText(el.id), 60)}` : '';
+    const ctx = (!id && (!label || GENERIC_LABELS.has(label))) ? containerContext(el) : '';
+    return `${kind}${label ? `「${clip(label, 40)}」` : ''}${id}${ctx}`;
   }
 
   const targetOf = (e) => (e.composedPath ? e.composedPath()[0] : e.target);
+  const NON_TEXT_INPUTS = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'hidden', 'range', 'color', 'image']);
+  const SENSITIVE_AUTOCOMPLETE = /password|cc-|one-time-code|tel|email/i;
+  let pendingInput = null;
+  let lastRecordedValue = new WeakMap();
+
+  function textInputTarget(raw) {
+    if (!(raw instanceof Element)) return null;
+    const tag = raw.tagName.toLowerCase();
+    if (tag === 'textarea') return raw;
+    if (tag === 'input') return NON_TEXT_INPUTS.has((raw.getAttribute('type') || 'text').toLowerCase()) ? null : raw;
+    return raw.isContentEditable ? raw.closest('[contenteditable=""],[contenteditable="true"]') || raw : null;
+  }
 
   function fieldValue(el) {
     const type = (el.getAttribute('type') || '').toLowerCase();
-    if (['password', 'tel', 'email'].includes(type) || SENSITIVE.test(el.name || '') || SENSITIVE.test(el.id || '')) return MASK;
-    if (el.tagName === 'SELECT') return [...el.selectedOptions].map((o) => o.text).join(', ');
+    const ac = el.getAttribute('autocomplete') || '';
+    const hints = [el.name, el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder'),
+      el.labels?.[0]?.textContent].filter(Boolean);
+    if (['password', 'tel', 'email', 'file', 'hidden'].includes(type) || SENSITIVE_AUTOCOMPLETE.test(ac)
+      || hints.some(h => SENSITIVE.test(h))) return MASK;
+    if (el.tagName === 'SELECT') return clip(redactText([...el.selectedOptions].map((o) => o.text).join(', ')), 200);
+    if (el.isContentEditable && !['INPUT', 'TEXTAREA'].includes(el.tagName)) {
+      if (SENSITIVE.test(el.getAttribute('aria-label') || '')) return MASK;
+      return clip(redactText(textOf(el)), 200);
+    }
     return clip(redactText(String(el.value ?? '')), 200);
   }
+
+  function flushPendingInput() {
+    if (!pendingInput) return;
+    const el = pendingInput;
+    pendingInput = null;
+    if (!isRecording()) return;
+    const value = fieldValue(el);
+    if (lastRecordedValue.get(el) === value) return;
+    lastRecordedValue.set(el, value);
+    push('action', { action: 'change', target: describe(el), value });
+  }
+
+  addEventListener('input', (e) => {
+    if (!isRecording()) return;
+    const el = textInputTarget(targetOf(e));
+    if (!el) return;
+    if (pendingInput && pendingInput !== el) flushPendingInput();
+    pendingInput = el;
+  }, true);
+
+  addEventListener('focusout', (e) => {
+    if (pendingInput && targetOf(e) === pendingInput) flushPendingInput();
+  }, true);
 
   addEventListener('click', (e) => {
     if (!isRecording()) return;
     const raw = targetOf(e);
+    if (pendingInput && raw !== pendingInput && !(raw instanceof Node && pendingInput.contains(raw))) flushPendingInput();
     const el = raw instanceof Element ? raw.closest(INTERACTIVE) || raw : raw;
     requestShot(push('action', { action: 'click', target: describe(el) }), 600);
   }, true);
@@ -502,23 +618,34 @@
     const el = targetOf(e);
     if (!isRecording() || !(el instanceof Element)) return;
     const type = (el.getAttribute('type') || '').toLowerCase();
-    if (type === 'checkbox' || type === 'radio') push('action', { action: 'check', target: describe(el), checked: el.checked });
-    else push('action', { action: 'change', target: describe(el), value: fieldValue(el) });
+    if (type === 'checkbox' || type === 'radio') {
+      flushPendingInput();
+      push('action', { action: 'check', target: describe(el), checked: el.checked });
+    } else {
+      if (pendingInput === el) pendingInput = null;
+      const value = fieldValue(el);
+      if (lastRecordedValue.get(el) === value) return;
+      lastRecordedValue.set(el, value);
+      push('action', { action: 'change', target: describe(el), value });
+    }
   }, true);
 
   addEventListener('keydown', (e) => {
-    if (!['Enter', 'Escape', 'Tab'].includes(e.key) || !isRecording()) return;
+    if (e.isComposing || e.keyCode === 229 || !['Enter', 'Escape', 'Tab'].includes(e.key) || !isRecording()) return;
+    flushPendingInput();
     const entry = push('action', { action: 'key', key: e.key, target: describe(targetOf(e)) });
     if (e.key === 'Enter') requestShot(entry, 600);
   }, true);
 
   addEventListener('submit', (e) => {
+    flushPendingInput();
     push('action', { action: 'submit', target: describe(targetOf(e)) });
   }, true);
 
   let lastUrl = location.href;
   function navigated(how) {
     if (location.href === lastUrl) return;
+    flushPendingInput();
     requestShot(push('navigation', { how, from: redactUrl(lastUrl), to: redactUrl(location.href) }), 800);
     lastUrl = location.href;
   }
@@ -533,10 +660,9 @@
   addEventListener('popstate', () => navigated('popstate'));
   addEventListener('hashchange', () => navigated('hashchange'));
 
-  const loadEvent = push('page-load', { url: redactUrl(location.href), isTop: window === top });
-  if (window === top) requestShot(loadEvent, 1200);
   addEventListener('DOMContentLoaded', () => {
-    if (loadEvent && sizes.has(loadEvent)) { loadEvent.title = document.title; track(loadEvent); }
+    const page = events.find(e => e.type === 'page-load');
+    if (page && isRecording()) { page.title = redactText(document.title); track(page); }
   });
 
   // ---------- API for the extension ----------
@@ -557,17 +683,13 @@
   }
 
   function start(startedAt, mode = 'manual') {
-    events = [];
-    totalBytes = 0;
-    dropped = 0;
-    okBodies.length = 0;
+    resetEvents();
     rec = { startedAt, mode };
-    writeRec();
     lastShotAt = 0;
     lastProblemShotAt = 0;
     // Stamped now, not at startedAt: a tab that joins a running session started recording when it joined.
     if (window === top) record('recording', { action: 'start', mode });
-    const page = record('page-load', { url: redactUrl(location.href), title: document.title, isTop: window === top });
+    const page = record('page-load', { url: redactUrl(location.href), title: redactText(document.title), isTop: window === top });
     if (window === top) requestShot(page, 300);
     scheduleAutoStop();
     wrapConsole();
@@ -590,6 +712,7 @@
   Object.defineProperty(window, '__epicTS', {
     value: Object.freeze({
       state,
+      clear,
       start,
       ensure,
       stop(reason = 'manual') {
@@ -597,11 +720,12 @@
         return state();
       },
       snapshot() {
+        flushPendingInput();
         isRecording(); // settles an overdue auto-stop
         return {
           meta: {
             url: redactUrl(location.href),
-            title: document.title,
+            title: redactText(document.title),
             isTop: window === top,
             userAgent: navigator.userAgent,
             language: navigator.language,

@@ -5,17 +5,17 @@ No Recap account, subscription, backend, or API key is required. The UI is curre
 Manual flow:
 1. Open a test website. Open the extension popup and click “单次录制” (single recording). The current page is preselected; video is disabled by default.
 2. Click “开始录制” (start recording). Interact with the site. A failed request or console error will appear in the diagnostic record. The toolbar shows recording status.
-3. Optionally click “标记问题发生在这里” to add a problem marker.
+3. Optionally click “标记” to add a problem marker.
 4. Click “停止录制” (stop). The review page opens automatically.
 5. Inspect the report preview. Screenshots, video, and request/response bodies are excluded from the exported report by default; these may have been collected locally during recording.
 6. Review included content, explicitly acknowledge the review checkbox, and click “导出 ZIP”. Confirm that the local archive contains the report and only selected attachments.
-7. A completed export ends the recording; the popup returns to its two entries. Until then, reopening the popup returns to the unfinished recording, which can also be explicitly discarded. Records are never silently replaced.
+7. After download, click “继续编辑” to revise the report. A second download keeps the original ZIP. Close all review tabs to end access to the completed report. An unfinished recording can be resumed for review or discarded from the popup.
 
-Multiple pages and continuous mode:
-The single-recording setup page lets the reviewer choose up to four pages. “持续录制” (continuous recording) records selected site origins and keeps only the most recent thirty minutes. Only one of the two modes can run at a time. New eligible tabs may join as slots become available. With “视频（含页面声音）” on, continuous mode records video only for the tab where the user opened the popup (one tab at a time; tabs that join automatically never record video), as five-minute clips of which the last thirty minutes are kept (720p, 10 fps, about 0.8 Mbps), capped at 300 MB. Video pauses when less than 1 GB of disk space remains; event capture continues. “停止录制并导出” stops collection, keeps the thirty minutes before the stop, and opens the review page; exporting ends the continuous recording.
+Multiple pages and continuous mode
+Select up to four tabs in “单次录制”. For “持续录制”, select site origins, check the list of eligible and waiting pages, then click “开启持续录制”. Eligible pages can join as slots become available. Only one recording mode runs at a time. Click “停止并检查” to review up to the last 30 minutes. Shorter ranges appear when enough history is available. Confirm the report before downloading.
 
-Optional video:
-Before a manual recording, enable “视频（含页面声音）”. Start from the tab to be recorded. Additional pages may require their own user action/authorization. This captures tab video and tab audio, not camera/microphone. Stop and explicitly select the video in the review page before export.
+Optional video
+Enable “录制视频和页面声音” and start on the test tab. For manual recordings, open the extension on each additional selected tab to authorize video. Continuous recording captures one tab's video at a time. Open the popup on another participating tab and click “改录此页” to switch. Automatic enrollment never starts video. Only tab audio and video are captured. The camera and microphone are not used. Continuous video is stored in approximately five-minute clips with a rolling 30-minute window and a 300 MB limit. Selected clips are exported whole and may start before the selected range.
 
-Privacy and architecture:
-No extension-operated server, analytics, advertisements, automatic AI upload, or remotely executed code. Data stays in browser storage/IndexedDB/memory until the user exports it. Page scripts are installed early for compatibility with page request wrappers, but diagnostic recording is gated on a user-started session. Sensitive text masking is best-effort; screenshots/video require user inspection. See the public privacy policy supplied in the Privacy practices tab.
+Privacy and architecture
+The extension does not operate a server, run remote code, use analytics or ads, or automatically upload to AI services. Page scripts load early. Only a user-started session saves diagnostic events. The extension stores drafts locally and temporarily retains media for re-export while the review page is open. Text masking is best-effort. “在本机记住隐藏词” saves custom terms locally for future reviews. Uncheck it to remove that preference and the saved terms. Inspect screenshots and video before sharing.

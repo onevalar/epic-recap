@@ -26,8 +26,69 @@ textarea{width:100%;height:160px;min-height:100px;max-height:200px;resize:vertic
 @media(prefers-reduced-motion:reduce){.badge.recording::before,.badge.continuous::before{animation:none}.setting input[type=checkbox],.setting input[type=checkbox]::after{transition:none}}
 .actions.side-by-side{flex-direction:row}.actions.side-by-side .btn{flex:1}
 .video-status{gap:4px}
-/* Home: two entries, each opens its own configuration page. */
-.entry{display:flex;align-items:center;gap:12px;width:100%;padding:16px;border:1px solid var(--line);border-radius:12px;background:var(--soft);text-align:left}.entry .stack{flex:1;gap:4px}.entry-title{font-size:16px;line-height:24px;font-weight:600}
-@media(hover:hover){.entry:not(:disabled):hover{background:var(--soft-hover);border-color:var(--control)}}
-.candidate:focus-within .ellipsis{white-space:normal;overflow-wrap:anywhere}
 .elapsed{font-variant-numeric:tabular-nums}
+
+/* Keep controls within the Chrome popup. The review page also imports this file. */
+.popup{max-width:100vw}
+.popup .view{gap:14px;padding:18px 20px}
+.popup .view[data-view="home"]{gap:16px}
+.popup .brand h1{font-size:16px}
+.mode-list{background:var(--soft);border-radius:14px}
+.entry{width:100%;display:flex;gap:14px;padding:17px 14px;align-items:center;border:none;text-align:left;background:none;border-radius:12px;position:relative}
+.entry+.entry:before{content:"";position:absolute;top:0;left:54px;right:16px;height:1px;background:var(--line)}
+.entry .stack{min-width:0;flex:1;gap:2px}
+.entry-title{font-size:16px;line-height:24px;font-weight:600}
+.mode-symbol{display:grid;place-items:center;width:26px;height:26px;color:var(--accent-fg);flex:none}
+.mode-symbol.single{border:2px solid currentColor;border-radius:50%}
+.mode-symbol.single::before{content:"";width:12px;height:12px;border-radius:50%;background:currentColor}
+.mode-symbol.loop{border:2px solid currentColor;border-radius:50%;position:relative;border-left-color:transparent;color:#62d6ae}
+.mode-symbol.loop::before{content:"";position:absolute;left:-1px;top:-1px;width:6px;height:7px;border:solid currentColor;border-width:0 0 2px 2px}
+.mode-symbol.loop::after{content:"";width:5px;height:6px;margin:-5px 0 0 5px;border:solid currentColor;border-width:0 0 2px 2px}
+.entry:enabled:hover{background:var(--soft-hover)}
+.entry:focus-visible{outline-offset:-2px}
+.popup .shortcut{display:flex;justify-content:space-between;align-items:center;gap:8px;padding-top:2px}
+.popup kbd{padding:2px 6px;border:1px solid var(--line);border-radius:6px;background:var(--soft);font:inherit;color:var(--fg);white-space:nowrap}
+.popup .nav{min-height:30px;width:fit-content;border-radius:4px}
+.popup .view[data-view="config"]{max-height:600px;gap:10px}
+.popup .view[data-view="config"]>:not(.picker){flex:none}
+.popup .picker{height:auto;max-height:252px;min-height:64px;gap:4px;overflow-anchor:none}
+.popup .picker-footer{gap:8px}
+.popup .candidate{padding:9px 10px;min-height:60px;background:none;border:0;border-radius:10px}
+.popup .candidate:has(input:checked){background:var(--soft-hover)}
+.popup .candidate:not(:has(input:checked,input:disabled)):hover{background:var(--soft)}
+.popup .candidate:focus-within .ellipsis{white-space:nowrap}
+.popup .candidate:has(:focus-visible){outline:2px solid var(--fg);outline-offset:-3px}
+.popup .candidate input:focus-visible{outline:0}
+.popup .coverage{font-size:13px;line-height:20px}
+.popup .coverage summary{min-height:26px;color:var(--fg)}
+.popup .coverage-pages{max-height:70px;overflow:auto;scrollbar-width:thin;padding-left:14px;color:var(--muted)}
+.popup .coverage-pages p{line-height:22px}
+.popup .inline-action,.popup .member-link{color:var(--fg);background:none;border:0;padding:0;text-align:left;min-height:24px;cursor:pointer}
+.popup .inline-action{font-size:12px;text-decoration:underline;text-underline-offset:3px}
+.popup .member-link:hover,.popup .member-link:focus-visible,.popup .nav:hover{text-decoration:underline;text-underline-offset:3px}
+.popup .view:is([data-view="continuous"],[data-view="recording"]){gap:10px}
+.popup .row>.badge{align-self:center}
+.popup .row>.brand{flex:1}
+.popup .time{font-size:38px;line-height:48px;letter-spacing:-1px}
+.popup .time-limit{font-size:15px;padding-top:9px;font-variant-numeric:tabular-nums}
+.popup .window{font-size:24px;line-height:32px}
+.popup .metric-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:0;background:var(--soft);border-radius:12px;margin:4px 0;padding:12px 0}
+.popup .metric{align-items:center;gap:1px;border:0;background:none;padding:0 4px;border-radius:0}
+.popup .metric+.metric{border-left:1px solid var(--line)}
+.popup .metric strong{font-size:19px;line-height:24px;overflow-wrap:anywhere}
+.popup .mark-confirmed :is(strong,p){color:var(--ok)}
+.popup .marker-row{display:flex;align-items:center;gap:8px}
+.popup .marker-row input{flex:1;min-width:0;min-height:44px;background:none}
+.popup #mark-problem{width:86px;min-height:44px;border-radius:10px;padding:10px;border-color:var(--line)}
+.popup #stop-recording::before{content:"";width:10px;height:10px;border-radius:2px;background:currentColor}
+.popup .badge:is(.recording,.continuous){background:none;padding-inline:0}
+.popup .member-list,.popup .site-list{padding:8px 12px;gap:4px}
+.popup .site-list .row{min-height:22px}
+.popup .video-status{padding:10px 12px}
+.popup #switch-video{font-size:12px;min-height:32px;border-radius:8px;padding:5px 9px;width:auto}
+.popup .btn .spinner{width:16px;height:16px;border-width:2px;border-top-color:currentColor}
+.popup .message{max-height:80px;overflow:auto;scrollbar-width:thin}
+.popup .error{overflow-wrap:anywhere}
+.popup .view:is([data-view="continuous"],[data-view="recording"]) .btn.stop{position:sticky;bottom:8px;box-shadow:0 8px 0 var(--bg)}
+.popup h2{font-size:24px;line-height:32px}
+.popup :is(h1,h2,h3):focus{outline:0}

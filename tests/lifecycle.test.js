@@ -158,6 +158,7 @@ test('stopped and interrupted manual drafts remain exportable after browser sess
 
 test('review defaults exclude media and bodies; explicit redaction and problem markers reach the exported preview', async () => {
  const now=Date.now(), savedPart=part(now);
+ savedPart.events.push({id:'biz',t:now-550,type:'network',method:'GET',url:origin+'/api',status:200,bizError:{message:'PRIVATE_DETAIL',rule:'code=PRIVATE_CODE'}});
  savedPart.events.push({id:'request',t:now-500,type:'network',method:'POST',url:origin+'/orders?token=PRIVATE_URL',status:500,
   requestBody:'{"token":"PRIVATE_JSON","item":"blue-shirt"}',responseBody:'customer=客户甲; token=PRIVATE_LOG; phone=13800000000'});
  savedPart.shots=[{id:'shot',t:now-1000,dataUrl:'data:image/png;base64,AAAA'}];
@@ -166,11 +167,11 @@ test('review defaults exclude media and bodies; explicit redaction and problem m
   problemMarks:{runId:String(savedPart.startedAt),entries:[{id:'mark',type:'marker',t:now-750,tab:'1',message:'点击后出错'}]}});
  const {id}=await api.prepareReview({id:1},{mode:'manual'});
  let preview=await api.previewReview(id);
- assert.equal(preview.shotCount,0);assert.doesNotMatch(preview.markdown,/blue-shirt|PRIVATE_URL|PRIVATE_JSON|PRIVATE_LOG|13800000000/);
+ assert.equal(preview.shotCount,0);assert.doesNotMatch(preview.markdown,/blue-shirt|PRIVATE_URL|PRIVATE_JSON|PRIVATE_LOG|13800000000|PRIVATE_DETAIL|PRIVATE_CODE/);
  assert.match(preview.markdown,/## 问题标记/);assert.match(preview.markdown,/点击后出错/);
  await api.updateReview(id,{includeBodies:true,redactions:'客户甲',note:'客户甲提交订单',expected:'显示订单编号',includedShots:['1:shot']});
  preview=await api.previewReview(id);
- assert.equal(preview.shotCount,1);assert.match(preview.markdown,/blue-shirt/);assert.match(preview.markdown,/显示订单编号/);
+ assert.equal(preview.shotCount,1);assert.match(preview.markdown,/blue-shirt/);assert.match(preview.markdown,/PRIVATE_DETAIL/);assert.match(preview.markdown,/显示订单编号/);
  assert.doesNotMatch(preview.markdown,/客户甲|PRIVATE_URL|PRIVATE_JSON|PRIVATE_LOG|13800000000/);
  await api.updateReview(id,{reviewed:true});assert.equal((await api.getReview(id)).reviewed,true);
  await api.updateReview(id,{note:'修改说明'});assert.equal((await api.getReview(id)).reviewed,false);
@@ -222,4 +223,207 @@ test('changed review content invalidates a failed export; unavailable selected v
  await api.updateReview(id,{redactions:'新增的隐私内容'});
  assert.equal(await api.getExportTask(),null);assert.equal((await api.getReview(id)).reviewed,false);
  await assert.rejects(api.exportReviewed({id:1},{id,retry:true}),/没有这份草稿/);
+});
+
+test('rolling screenshot retention evicts oldest normal shot and keeps problem/marker shots', async () => {
+ const origCapture = chrome.tabs.captureVisibleTab;
+ const origNow = Date.now;
+ let clockNow = 100000;
+ Date.now = () => clockNow;
+ tabs = [{ id: 1, title: '订单', url: `${origin}/`, active: true, windowId: 1 }];
+ chrome.tabs.captureVisibleTab = async () => `data:image/jpeg;base64,SHOT_${clockNow}`;
+ try {
+  await capture.setRecording(1, { startedAt: clockNow - 1000, mode: 'manual' });
+  clockNow += 2000;
+  await capture.handleShotRequest({ id: 1 }, { id: 'err1', problem: true });
+  for (let i = 1; i <= 13; i++) {
+   clockNow += 2000;
+   await capture.handleShotRequest({ id: 1 }, { id: `n${i}`, problem: false });
+  }
+  const shots = await capture.getShots(1);
+  assert.equal(shots.length, 13);
+  assert.ok(shots.some(s => s.id === 'err1'), 'problem shot must be retained');
+  assert.ok(!shots.some(s => s.id === 'n1'), 'oldest normal shot must be evicted');
+  assert.ok(shots.some(s => s.id === 'n13'), 'newest normal shot must be retained');
+  assert.equal(local.data['shot:1:n1'], undefined, 'evicted shot data must be removed from storage');
+ } finally {
+  chrome.tabs.captureVisibleTab = origCapture;
+  Date.now = origNow;
+ }
+});
+
+test('long timeline preserves early errors and problem markers while collapsing routine stretches', async () => {
+ const { buildMarkdown } = await import('../report.js');
+ const base = 1700000000000;
+ const events = [
+  { id: 'start', t: base, type: 'recording', action: 'start', mode: 'continuous' },
+  { id: 'early-err', t: base + 10000, type: 'error', message: '早期关键报错' },
+  { id: 'early-mark', t: base + 20000, type: 'marker', tab: '1', message: '早期问题标记' },
+ ];
+ for (let i = 0; i < 450; i++) {
+  events.push({ id: `ok-${i}`, t: base + 60000 + i * 1000, type: 'console', level: 'log', message: `routine-${i}` });
+ }
+ const md = buildMarkdown({
+  meta: { url: `${origin}/`, title: '订单', exportedAt: base + 600000, timeZone: 'Asia/Shanghai',
+   userAgent: 'test', viewport: '1280x720', screen: '1280x720', language: 'zh-CN',
+   recording: { mode: 'continuous', startedAt: base, stoppedAt: base + 550000, rangeMinutes: 30 }, maxMinutes: 10 },
+  tabs: [{ key: '1', label: '订单', url: `${origin}/`, title: '订单' }],
+  events, net: [], perf: [], shots: [], videos: [],
+ });
+ assert.match(md, /早期关键报错/);
+ assert.match(md, /早期问题标记/);
+ assert.match(md, /此处省略 \d+ 条常规请求与日志/);
+});
+
+test('review supports marker edits, continuous range switching, remembered redactions, and standalone reopen', async () => {
+ const stoppedAt = Date.now();
+ await local.set({
+  rememberRedactions: true,
+  savedRedactions: '内部客户名称',
+  continuousRun: { id: 'run-range', origins: [origin], startedAt: stoppedAt - 20 * 60000, stoppedAt },
+  problemMarks: { runId: 'run-range', entries: [
+   { id: 'm-recent', type: 'marker', t: stoppedAt - 15000, tab: '1', message: '问题发生在这里' },
+  ] },
+ });
+ const earlySeg = { ...part(stoppedAt - 12 * 60000), id: '1-early', events: [{ id: 'e-old', t: stoppedAt - 12 * 60000 - 1000, type: 'error', message: '十二分钟前的报错' }] };
+ const lateSeg = { ...part(stoppedAt), id: '1-late', events: [{ id: 'e-new', t: stoppedAt - 30000, type: 'error', message: '刚刚发生的报错' }],
+  shots: [{ id: 's-late', t: stoppedAt - 30000, dataUrl: 'data:image/png;base64,AAAA' }] };
+ await capture.saveSegment(origin, earlySeg);
+ await capture.saveSegment(origin, lateSeg);
+
+ const { id } = await api.prepareReview({ id: 1 }, { mode: 'continuous' });
+ let draft = await api.getReview(id);
+ assert.equal(draft.redactions, '内部客户名称');
+ assert.ok(draft.availableSpanMs > 5 * 60000);
+
+ await api.updateReview(id, { note: '内部客户名称点击提交失败', markerEdits: { 'm-recent': '按钮点击后无响应' }, includedShots: ['1:s-late'] });
+ const switched = await api.updateReview(id, { rangeMinutes: 5 });
+ assert.equal(switched.snapshotChanged, true);
+ let preview = await api.previewReview(id);
+ assert.match(preview.markdown, /刚刚发生的报错/);
+ assert.doesNotMatch(preview.markdown, /十二分钟前的报错/);
+ assert.match(preview.markdown, /按钮点击后无响应/);
+ assert.doesNotMatch(preview.markdown, /内部客户名称/);
+ assert.equal(preview.shotCount, 1);
+
+ await api.updateReview(id, { removedMarkers: ['m-recent'] });
+ assert.doesNotMatch((await api.previewReview(id)).markdown, /按钮点击后无响应/);
+ await api.updateReview(id, { reviewed: true });
+ draft = await api.getReview(id);
+ await api.exportReviewed({ id: 1 }, { id });
+ assert.equal(await api.getContinuousRun(), null, 'export still ends the continuous task');
+
+ assert.equal((await api.getReview(id)).task.status, 'complete');
+ const reopened = await api.reopenReview(draft);
+ assert.equal(reopened.standalone, true);
+ await api.updateReview(id, { note: '补充第二份导出说明', removedMarkers: [] });
+ await api.updateReview(id, { reviewed: true });
+ await api.exportReviewed({ id: 1 }, { id });
+ assert.equal(await api.getContinuousRun(), null);
+ await api.cleanupReview();
+ await assert.rejects(api.reopenReview(draft), /无法重新打开/);
+});
+
+test('four tabs on one site retain six full intervals each, and overwritten checkpoints remove obsolete pixels', async () => {
+ const end = Date.now();
+ for (let i = 5; i >= 0; i--) for (let tabId = 1; tabId <= 4; tabId++) {
+  const endedAt = end - i * 300000;
+  const id = `${tabId}-${i}`;
+  const segment = { ...part(endedAt), tabId, id, startedAt: endedAt - 300000 };
+  if (tabId === 1 && i === 5) {
+   await capture.saveSegment(origin, { ...segment, shots: [{ id: 'old', dataUrl: 'OLD' }] });
+   assert.ok(local.data[`segshot:${id}:old`]);
+  }
+  await capture.saveSegment(origin, segment);
+ }
+ assert.equal((await capture.listSegments(origin)).length, 24);
+ assert.equal(local.data['segshot:1-5:old'], undefined);
+ await capture.saveSegment(origin, { ...part(end - 40 * 60000), id: 'stale' });
+ assert.equal(await capture.loadSegment('stale'), null);
+});
+
+test('a delayed capture cannot store a different page after navigation or a stopped recording', async () => {
+ const originalCapture = chrome.tabs.captureVisibleTab;
+ tabs[0].active = true;
+ const rec = { mode: 'continuous', origin, startedAt: Date.now() };
+ await capture.setRecording(1, rec);
+ try {
+  chrome.tabs.captureVisibleTab = async () => {
+   tabs[0].url = 'https://other.example/';
+   return 'data:image/jpeg;base64,OTHER';
+  };
+  await capture.handleShotRequest({ id: 1 }, { id: 'changed', problem: true });
+  assert.deepEqual(await capture.getShots(1), []);
+  await capture.clearCollected(1);
+  tabs[0].url = origin;
+  chrome.tabs.captureVisibleTab = async () => {
+   await capture.clearRecording(1);
+   return 'data:image/jpeg;base64,STALE';
+  };
+  await capture.handleShotRequest({ id: 1 }, { id: 'stopped', problem: true });
+  assert.deepEqual(await capture.getShots(1), []);
+ } finally {
+  chrome.tabs.captureVisibleTab = originalCapture;
+  await capture.clearRecording(1);
+  await capture.clearCollected(1);
+ }
+});
+
+test('requests from a previous task or a navigation outside a continuous site are not exported', async () => {
+ const t = Date.now();
+ const req = { tabId: 1, requestId: 'before', type: 'xmlhttprequest', method: 'GET', frameId: 0, url: origin + '/old', timeStamp: t };
+ await capture.setRecording(1, { mode: 'manual', startedAt: t });
+ await capture.onBeforeRequest(req);
+ await capture.clearRecording(1);
+ await capture.setRecording(1, { mode: 'continuous', startedAt: t + 1, origin });
+ await capture.onCompleted({ ...req, statusCode: 200, timeStamp: t + 2 });
+ for (const [requestId, type, url] of [['away','main_frame','https://other.example/'],['valid','xmlhttprequest',origin + '/ok']]) {
+  const d = { ...req, requestId, type, url, timeStamp: t + 3, initiator: origin };
+  await capture.onBeforeRequest(d);
+  await capture.onCompleted({ ...d, timeStamp: t + 4, statusCode: 200 });
+ }
+ assert.deepEqual((await capture.getCollected(1)).net.map(e=>e.url), [origin + '/ok']);
+ await capture.clearRecording(1);
+ await capture.clearCollected(1);
+});
+
+test('mask sensitive form and URL fields while preserving repeated filter values', () => {
+ const {redactText, redactUrl} = globalThis.__epicRecapPrivacy;
+ const url = new URL(redactUrl(origin + '/a%40example.com?filter=a&filter=b&otp=123123#route?token=HIDDEN&pin=4231&cc-number=4123456789012345'));
+ assert.deepEqual(url.searchParams.getAll('filter'), ['a','b']);
+ assert.doesNotMatch(url.href,/example.com|123123|HIDDEN|4231|412345/);
+ assert.doesNotMatch(redactText('{"cvv":"777","cardNumber":"4242424242424242","验证码":"321321"}'),/777|424242|321321/);
+ assert.equal(redactText('000083'), '000083');
+});
+
+test('redaction covers encoded URLs, CSV quotes, file names, and the AI handoff', async () => {
+ const now = Date.now(), saved = part(now);
+ const secret = '客户[甲]+';
+ saved.meta.title = secret;
+ saved.net = [{ t: now - 100, type: 'image', method: 'GET', url: origin + '/' + encodeURIComponent(secret), initiator: 'A"B', status: 200, duration: 10 }];
+ saved.shots = [{id:'s',t:now-200,dataUrl:'data:image/png;base64,AAAA'}];
+ await capture.setSession({startedAt:saved.startedAt,stoppedAt:now,tabs:{1:{}}});
+ await local.set({manualArchive:{runId:String(saved.startedAt),parts:[saved],savedAt:now}});
+ const {id} = await api.prepareReview({id:1},{mode:'manual'});
+ await api.updateReview(id,{includedShots:['1:s'],note:secret,redactions:secret+'\nA"B'});
+ const preview = await api.previewReview(id);
+ assert.match(preview.networkCsv,/GET/);
+ for (const output of [preview.markdown, preview.networkCsv, preview.aiText, ...preview.files]) {
+  assert.ok(!output.includes(secret) && !output.includes(encodeURIComponent(secret)));
+  assert.doesNotMatch(output,/A""B/);
+ }
+ const { buildNetworkCsv } = await import('../report.js');
+ assert.ok(buildNetworkCsv([{tab:'1',t:now}], [{key:'1', label:'=1+1'}]).includes('"\'=1+1"'));
+});
+
+test('a burst of errors cannot push the last action or marker out of the timeline', async () => {
+ const { buildMarkdown } = await import('../report.js');
+ const now = Date.now(), saved=part(now);
+ const events=Array.from({length:450},(_,i)=>({type:'error',t:now-2000+i,message:'连续错误'}));
+ events.push({type:'marker',t:now-900,tab:'1',message:'用户标记'});
+ events.push({type:'action',action:'click',target:'确认提交',t:now-800});
+ const md=buildMarkdown({meta:{...saved.meta,recording:{startedAt:now-5000,stoppedAt:now}},events});
+ const timeline=md.split('## 时间线')[1].split('## 报错详情')[0];
+ assert.match(timeline,/确认提交/);
+ assert.match(timeline,/用户标记/);
 });

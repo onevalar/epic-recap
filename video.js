@@ -4,6 +4,7 @@ import { CONTINUOUS_KEEP_MINUTES, MAX_MINUTES } from './capture.js';
 
 let creating;
 async function ensureOffscreen() {
+  if (creating) return creating;
   if (await chrome.offscreen.hasDocument()) return;
   creating ||= chrome.offscreen.createDocument({
     url: 'offscreen.html',
@@ -48,9 +49,13 @@ export async function startRollingVideo(tabId) {
 }
 export const stopRollingVideo = (tabId) => send('roll-stop', tabId);
 export const cutRollingVideo = () => send('roll-cut', null);
-export const rollingVideoStatus = async () => (await chrome.offscreen.hasDocument() ? send('roll-status', null) : { tabs: [] });
+export async function rollingVideoStatus(stoppedAt) {
+  if (stoppedAt) await ensureOffscreen();
+  return await chrome.offscreen.hasDocument()
+    ? send('roll-status', null, { stoppedAt, keepMs: CLIP_KEEP_MINUTES * 60000 }) : { tabs: [] };
+}
 export const rollingVideoTabs = async () => (await rollingVideoStatus()).tabs || [];
-export const listClips = async () => { await ensureOffscreen(); return (await send('clips', null)).clips; };
+export const listClips = async () => { await ensureOffscreen(); return (await send('clips', null)).clips || []; };
 export const clearClips = async () => { await ensureOffscreen(); return send('clips-clear', null); };
 
 export const stopVideo = (tabId) => send('video-stop', tabId);

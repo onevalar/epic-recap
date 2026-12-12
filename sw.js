@@ -3,7 +3,7 @@ import {
   helloFromFrame, isRecordingTab, joinSession, leaveSession, memberClosed, originOf, rotateSegment,
   showRecordingBadge, startSession, stopSession, startContinuousGroup, stopContinuousGroup, closeContinuous, withLifecycle,
   checkpointRecordings, continuousCoverage, fillContinuousSlots, getContinuousRun, markProblem,
-  prepareReview, getReview, updateReview, previewReview, exportReviewed,
+  cleanupReview, prepareReview, getReview, updateReview, previewReview, exportReviewed, reopenReview, switchContinuousVideo,
 } from './export.js';
 import {
   clearAllTabData, getSession, handleHandover, handleShotRequest, handleTick,
@@ -32,6 +32,7 @@ async function dispatchCommand({ name, tabId, options = {} }) {
     case 'close': return closeSession(options);
     case 'export': return exportSession(await tab(), options.note, options);
     case 'video-authorize': return authorizeVideo(tabId);
+    case 'video-switch': return switchContinuousVideo(tabId);
     case 'continuous-on': return startContinuousGroup(options.origins || [originOf((await tab()).url)], tabId, { video: Boolean(options.video) });
     case 'continuous-off': return stopContinuousGroup();
     case 'continuous-close': return closeContinuous(options);
@@ -43,6 +44,7 @@ async function dispatchCommand({ name, tabId, options = {} }) {
     case 'save-review': return updateReview(options.id, options.changes);
     case 'preview-review': return previewReview(options.id);
     case 'export-reviewed': return exportReviewed(await tab(), options);
+    case 'reopen-review': return reopenReview(options);
     default: throw new Error(`未知指令 ${name}`);
   }
 }
@@ -56,9 +58,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case 'hello':
       withLifecycle(() => helloFromFrame(sender)).then(sendResponse, () => sendResponse(null));
       return true;
-    case 'command':
+    case 'command': {
+      const source = sender.url?.split(/[?#]/, 1)[0];
+      if (sender.id !== chrome.runtime.id || !['popup.html', 'review.html'].some(path => source === chrome.runtime.getURL(path))) return false;
       runCommand(msg).then((result) => sendResponse({ ok: true, result }), (err) => sendResponse({ ok: false, error: err.message }));
       return true;
+    }
     default: return false;
   }
 });
@@ -69,7 +74,8 @@ function flashBadge(tabId, ok, title) {
   if (title) chrome.action.setTitle({ tabId, title });
   setTimeout(async () => {
     const rec = await isRecordingTab(tabId);
-    if (rec) showRecordingBadge(tabId, rec.mode); else chrome.action.setBadgeText({ tabId, text: '' });
+    await chrome.action.setTitle({ tabId, title: 'Recap' }).catch(() => {});
+    if (rec) showRecordingBadge(tabId, rec.mode); else chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
   }, 3000);
 }
 
@@ -103,7 +109,8 @@ async function toggleActiveTab() {
     }
     const tabIds = [tab.id];
     const { prefVideo } = await chrome.storage.local.get('prefVideo');
-    await withLifecycle(() => startSession(tabIds, { video: prefVideo === true }, tab.id));
+    const { problems } = await withLifecycle(() => startSession(tabIds, { video: prefVideo === true }, tab.id));
+    if (problems.length) flashBadge(tab.id, false, '已开始记录操作，录屏失败。请打开 Recap 重试录屏。');
   } catch (err) {
     flashBadge(tab.id, false, `操作失败：${err.message}`);
   }
@@ -139,38 +146,47 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 // Switching to a recorded tab goes on the timeline, with a screenshot of what it shows.
 chrome.tabs.onActivated.addListener(async ({ tabId }) => {
-  if (!(await isRecordingTab(tabId))) return;
+  const owner = await isRecordingTab(tabId);
+  if (!owner) return;
   const shot = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   await recordSwitch({ t: Date.now(), tabId, shot });
-  setTimeout(() => handleShotRequest({ id: tabId }, { id: shot, problem: false }), 500);
+  setTimeout(() => handleShotRequest({ id: tabId }, { id: shot, problem: false, startedAt: owner.startedAt }).catch(() => {}), 500);
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, info) => {
+  if (info.url) await withLifecycle(() => cleanupReview()).catch(() => {});
   if (info.status === 'complete') await withLifecycle(() => fillContinuousSlots(tabId)).catch(() => {});
   const rec = await isRecordingTab(tabId);
   if (!rec) return;
   // A continuously recorded tab left the site: save what it has and stop.
   if (info.url && rec.mode === 'continuous' && originOf(info.url) !== rec.origin) {
-    await withLifecycle(async () => { await rotateSegment(tabId, { restart: false }); await fillContinuousSlots(); });
+    await withLifecycle(async () => {
+      const current = await isRecordingTab(tabId);
+      if (current?.mode !== 'continuous' || current.startedAt !== rec.startedAt) return;
+      await rotateSegment(tabId, { restart: false });
+      await fillContinuousSlots(tabId);
+    }).catch(() => {});
     return;
   }
   // Keep the REC badge on while the recording tab reloads or navigates.
   if (info.status === 'loading') showRecordingBadge(tabId, rec.mode);
 });
 
-chrome.tabs.onRemoved.addListener(async (tabId) => {
-  const rec = await isRecordingTab(tabId);
-  if (rec?.mode === 'continuous') {
-    await withLifecycle(async () => { await rotateSegment(tabId, { restart: false }); await fillContinuousSlots(); await checkpointRecordings(); }).catch(() => {});
-    await discardTab(tabId).catch(() => {});
-    return;
-  }
-  if (await withLifecycle(() => memberClosed(tabId))) return;
-  await discardTab(tabId).catch(() => {});
+chrome.tabs.onRemoved.addListener(tabId => {
+  withLifecycle(async () => {
+    await cleanupReview();
+    const rec = await isRecordingTab(tabId);
+    if (rec?.mode === 'continuous') {
+      await rotateSegment(tabId, { restart: false });
+      await fillContinuousSlots();
+      await checkpointRecordings();
+    } else if (await memberClosed(tabId)) return;
+    await discardTab(tabId);
+  }).catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  withLifecycle(async () => { await getSession(); await getContinuousRun(); await clearAllTabData(); }).catch(() => {});
+  withLifecycle(async () => { await getSession(); await getContinuousRun(); await clearAllTabData(); await cleanupReview({ startup: true }); }).catch(() => {});
 });
 
 // Lets automated tests drive the extension without opening the popup.

@@ -26,7 +26,7 @@ async function storedVideo(tabId, operation, value) {
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg?.target !== 'offscreen') return;
+  if (msg?.target !== 'offscreen' || _sender.id !== chrome.runtime.id || _sender.url !== chrome.runtime.getURL('sw.js')) return;
   handle(msg).then(
     (result) => sendResponse({ ok: true, ...result }),
     (err) => sendResponse({ ok: false, error: String(err?.message || err) }),
@@ -34,12 +34,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return true;
 });
 
-async function handle({ type, tabId, streamId, maxMs, files, url, clipMs, keepMs, maxBytes }) {
+async function handle({ type, tabId, streamId, maxMs, files, url, clipMs, keepMs, maxBytes, stoppedAt }) {
   switch (type) {
     case 'roll-start': return rollStart(tabId, streamId, { clipMs, keepMs, maxBytes });
     case 'roll-stop': await rollStop(tabId); return {};
     case 'roll-cut': await Promise.all([...rolling.keys()].map((id) => cut(id, true))); return {};
-    case 'roll-status': return rollStatus();
+    case 'roll-status': return rollStatus(stoppedAt, keepMs);
     case 'clips': return { clips: await listClips() };
     case 'clips-clear': await clearClips(); return {};
     case 'video-start': return start(tabId, streamId, maxMs);
@@ -62,6 +62,19 @@ async function info(tabId) {
   return { recording: Boolean(s.recorder && s.recorder.state !== 'inactive'), url: s.url, size: s.size, duration: s.duration, startedAt: s.startedAt, error: s.error };
 }
 
+// Capturing a tab mutes it; restore playback without changing system volume.
+function playAudio(stream) {
+  if (!stream.getAudioTracks().length) return;
+  const context = new AudioContext();
+  try {
+    context.createMediaStreamSource(stream).connect(context.destination);
+    return context;
+  } catch (error) {
+    context.close();
+    throw error;
+  }
+}
+
 async function start(tabId, streamId, maxMs) {
   await discard(tabId);
   const source = { chromeMediaSource: 'tab', chromeMediaSourceId: streamId };
@@ -69,14 +82,17 @@ async function start(tabId, streamId, maxMs) {
     video: { mandatory: { ...source, maxWidth: 1920, maxHeight: 1080, maxFrameRate: 15 } },
     audio: { mandatory: source },
   });
-  // Capturing a tab mutes it for the user; play its sound back so nothing changes for them.
-  let audioContext;
-  if (stream.getAudioTracks().length) {
-    audioContext = new AudioContext();
-    audioContext.createMediaStreamSource(stream).connect(audioContext.destination);
+  let audioContext, recorder;
+  try {
+    audioContext = playAudio(stream);
+    const mimeType = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
+    recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 1_500_000 });
+    recorder.start(1000);
+  } catch (error) {
+    stream.getTracks().forEach(t => t.stop());
+    audioContext?.close();
+    throw error;
   }
-  const mimeType = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
-  const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 1_500_000 });
   const s = { recorder, stream, audioContext, chunks: [], startedAt: Date.now() };
   s.done = new Promise((resolve) => {
     recorder.onstop = async () => {
@@ -97,7 +113,6 @@ async function start(tabId, streamId, maxMs) {
   recorder.onerror = () => { s.error = '视频录制中断，页面数据仍保留。'; if (recorder.state !== 'inactive') recorder.stop(); };
   // The tab was closed or the capture otherwise ended.
   stream.getVideoTracks()[0]?.addEventListener('ended', () => { if (recorder.state !== 'inactive') recorder.stop(); });
-  recorder.start(1000);
   s.timer = setTimeout(() => { if (recorder.state !== 'inactive') recorder.stop(); }, maxMs + 2000);
   sessions.set(tabId, s);
   return {};
@@ -116,11 +131,9 @@ async function discard(tabId) {
   if (!s) { await storedVideo(tabId, 'delete'); return; }
   sessions.delete(tabId);
   clearTimeout(s.timer);
-  if (s.recorder && s.recorder.state !== 'inactive') {
-    s.recorder.onstop = null;
-    s.recorder.stop();
-    s.stream.getTracks().forEach((t) => t.stop());
-    s.audioContext?.close();
+  if (s.recorder) {
+    if (s.recorder.state !== 'inactive') s.recorder.stop();
+    await s.done;
   }
   if (s.url) URL.revokeObjectURL(s.url);
   await storedVideo(tabId, 'delete');
@@ -204,16 +217,19 @@ async function rollStart(tabId, streamId, limits) {
     video: { mandatory: { ...source, ...ROLL_VIDEO } },
     audio: { mandatory: source },
   });
-  let audioContext;
-  if (stream.getAudioTracks().length) {
-    audioContext = new AudioContext();
-    audioContext.createMediaStreamSource(stream).connect(audioContext.destination);
+  const r = { tabId, stream, limits };
+  try {
+    r.audioContext = playAudio(stream);
+    // Only retire the old stream after the new capture and recorder are ready.
+    record(r);
+    rolling.set(tabId, r);
+    stream.getVideoTracks()[0]?.addEventListener('ended', () => rollStop(tabId).catch(() => {}));
+    for (const old of [...rolling.keys()]) if (old !== tabId) await rollStop(old);
+    return {};
+  } catch (error) {
+    release(tabId, r);
+    throw error;
   }
-  const r = { tabId, stream, audioContext, limits };
-  rolling.set(tabId, r);
-  stream.getVideoTracks()[0]?.addEventListener('ended', () => rollStop(tabId).catch(() => {}));
-  record(r);
-  return {};
 }
 
 function record(r) {
@@ -228,19 +244,30 @@ function record(r) {
     const key = `${clip.id}:${String(clip.seq++).padStart(6, '0')}`, part = { clipId: clip.id, tabId: clip.tabId, startedAt: clip.startedAt, t: Date.now(), blob: e.data };
     clip.size += e.data.size;
     writes = writes.then(() => idb('clipParts', 'readwrite', (store) => store.put(part, key)))
-      .catch(() => { rollError = '视频写入本地失败，已暂停；操作、请求和截图照常记录。'; });
+      .catch(() => {
+        rollError = '视频写入本地失败，已暂停。操作、请求和截图照常记录。';
+        if (rolling.get(r.tabId) === r && recorder.state !== 'inactive') rollStop(r.tabId).catch(() => {});
+      });
   };
   r.done = new Promise((resolve) => {
     recorder.onstop = async () => {
       await writes;
-      await finish(clip.id, Date.now()).catch(() => {});
-      await prune(r.limits).catch(() => {});
+      try {
+        await finish(clip.id, Date.now());
+        await prune(r.limits);
+      } catch { rollError = '视频片段未能完整保存。操作、请求和截图照常记录。'; }
       resolve();
     };
   });
-  recorder.onerror = () => { if (recorder.state !== 'inactive') recorder.stop(); };
+  recorder.onerror = () => {
+    rollError = '视频录制中断。操作、请求和截图照常记录。';
+    if (rolling.get(r.tabId) === r) rollStop(r.tabId).catch(() => {});
+  };
   recorder.start(FLUSH_MS);
-  r.timer = setTimeout(() => cut(r.tabId, true), r.limits.clipMs);
+  r.timer = setTimeout(() => cut(r.tabId, true).catch(() => {
+    rollError = '视频录制中断。操作、请求和截图照常记录。';
+    if (rolling.get(r.tabId) === r) release(r.tabId, r);
+  }), r.limits.clipMs);
 }
 
 // Join a clip's saved pieces into one playable file. Blobs read from IndexedDB stay on disk.
@@ -269,9 +296,8 @@ function cut(tabId, next) {
   const r = rolling.get(tabId);
   if (!r) return Promise.resolve();
   r.cutting = (r.cutting || Promise.resolve()).then(async () => {
-    if (r.recorder.state === 'inactive') return;
     clearTimeout(r.timer);
-    r.recorder.stop();
+    if (r.recorder.state !== 'inactive') r.recorder.stop();
     await r.done;
     if (!next || rolling.get(tabId) !== r || !r.stream.active) return;
     if (rollError || await lowOnSpace()) { rollError ||= LOW_SPACE; release(tabId, r); return; }
@@ -289,8 +315,8 @@ function release(tabId, r) {
 async function rollStop(tabId) {
   const r = rolling.get(tabId);
   if (!r) return;
-  await cut(tabId, false);
-  if (rolling.get(tabId) === r) release(tabId, r);
+  try { await cut(tabId, false); }
+  finally { if (rolling.get(tabId) === r) release(tabId, r); }
 }
 
 async function prune({ keepMs, maxBytes }) {
@@ -304,13 +330,16 @@ async function prune({ keepMs, maxBytes }) {
 }
 
 // What the popup shows: which tab records, how much video is kept, and why it paused.
-async function rollStatus() {
-  const clips = await allClips();
-  const live = [...rolling.values()].map((r) => r.clip).filter(Boolean);
-  const from = Math.min(...clips.map((c) => c.startedAt), ...live.map((c) => c.startedAt));
-  return { tabs: [...rolling.keys()], error: rollError,
-    keptMs: Number.isFinite(from) ? Date.now() - from : 0,
-    bytes: clips.reduce((n, c) => n + c.size, 0) + live.reduce((n, c) => n + c.size, 0) };
+async function rollStatus(stoppedAt, keepMs) {
+  if (stoppedAt && !rolling.size) await salvage();
+  const end = stoppedAt || Date.now(), cutoff = end - keepMs;
+  const clips = (await allClips()).filter(c => c.endedAt >= cutoff && c.startedAt <= end);
+  const saved = new Set(clips.map(c => c.id));
+  const live = [...rolling.values()].map(r => r.clip).filter(c => c && !saved.has(c.id));
+  const retained = [...clips, ...live];
+  return { tabs: [...rolling.keys()], error: rollError, clipCount: clips.length,
+    keptMs: retained.reduce((n, c) => n + Math.max(0, (c.endedAt || end) - Math.max(c.startedAt, cutoff)), 0),
+    bytes: retained.reduce((n, c) => n + c.size, 0) };
 }
 
 async function listClips() {
@@ -322,10 +351,7 @@ async function listClips() {
 }
 
 async function clearClips() {
-  for (const [tabId, r] of [...rolling]) {
-    if (r.recorder.state !== 'inactive') { r.recorder.onstop = null; r.recorder.ondataavailable = null; r.recorder.stop(); }
-    release(tabId, r);
-  }
+  for (const tabId of [...rolling.keys()]) await rollStop(tabId);
   rollError = '';
   await idb('clips', 'readwrite', (store) => store.clear());
   await idb('clipParts', 'readwrite', (store) => store.clear());
